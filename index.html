@@ -117,6 +117,8 @@
         <div><dt>Chain ID</dt><dd id="chain-id"></dd></div>
         <div><dt>Nonce latest</dt><dd id="nonce-latest"></dd></div>
         <div><dt>Gas price (wei)</dt><dd id="gas-wei"></dd></div>
+        <div><dt>RPC selecionado</dt><dd id="rpc-used"></dd></div>
+        <div><dt>Latência</dt><dd id="rpc-latency"></dd></div>
       </dl>
       <button id="copy" class="secondary" type="button">Copiar dados JSON</button>
     </section>
@@ -127,18 +129,25 @@
     </nav>
   </main>
   <script>
-    const RPC_URL = "https://rpc.pulsechain.com";
+    const RPC_URLS = [
+      "https://rpc.pulsechain.com",
+      "https://rpc.libertyswap.finance",
+      "https://pulsechain-rpc.publicnode.com"
+    ];
     const EXPECTED_CHAIN_ID = 369;
+    const RPC_TIMEOUT_MS = 8000;
+    const RPC_CACHE_MS = 30000;
     const form = document.getElementById("lookup-form");
     const fromInput = document.getElementById("from");
     const lookupButton = document.getElementById("lookup");
     const statusBox = document.getElementById("status");
     const results = document.getElementById("results");
     const copyButton = document.getElementById("copy");
-    let activeController = null;
     let requestSequence = 0;
     let debounceTimer = null;
     let preparedData = null;
+    let rpcCache = null;
+    let rpcProbePromise = null;
 
     function setStatus(message, type = "") {
       statusBox.textContent = message;
@@ -156,64 +165,110 @@
       return fraction ? `${whole}.${fraction}` : whole.toString();
     }
 
-    async function rpc(method, params, signal) {
-      const response = await fetch(RPC_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
-        signal
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const payload = await response.json();
-      if (payload.error) throw new Error(payload.error.message || "Erro JSON-RPC");
-      return payload.result;
+    async function rpcAt(url, method, params) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
+          signal: controller.signal
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const payload = await response.json();
+        if (payload.error) throw new Error(payload.error.message || "Erro JSON-RPC");
+        return payload.result;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    async function probeRpc(url) {
+      const started = performance.now();
+      const chainHex = await rpcAt(url, "eth_chainId", []);
+      const latency = Math.round(performance.now() - started);
+      const chainId = Number(BigInt(chainHex));
+      if (chainId !== EXPECTED_CHAIN_ID) throw new Error(`Chain ID inesperado em ${url}: ${chainId}`);
+      return { url, latency };
+    }
+
+    async function getRpcCandidates() {
+      if (rpcCache && Date.now() - rpcCache.timestamp < RPC_CACHE_MS) return rpcCache.candidates;
+      if (!rpcProbePromise) {
+        rpcProbePromise = (async () => {
+          const results = await Promise.allSettled(RPC_URLS.map(probeRpc));
+          const candidates = results
+            .filter(result => result.status === "fulfilled")
+            .map(result => result.value)
+            .sort((a, b) => a.latency - b.latency);
+          if (!candidates.length) throw new Error("Nenhum RPC respondeu. Verifica a ligação ou um bloqueio de CORS.");
+          rpcCache = { timestamp: Date.now(), candidates };
+          return candidates;
+        })();
+      }
+      try {
+        return await rpcProbePromise;
+      } finally {
+        rpcProbePromise = null;
+      }
     }
 
     async function loadNetworkData(address) {
-      if (activeController) activeController.abort();
-      activeController = new AbortController();
       const sequence = ++requestSequence;
       lookupButton.disabled = true;
       results.hidden = true;
       preparedData = null;
-      setStatus("A consultar a PulseChain…", "pending");
+      setStatus("A medir a latência dos RPCs…", "pending");
       try {
-        const [chainHex, pendingHex, latestHex, gasHex] = await Promise.all([
-          rpc("eth_chainId", [], activeController.signal),
-          rpc("eth_getTransactionCount", [address, "pending"], activeController.signal),
-          rpc("eth_getTransactionCount", [address, "latest"], activeController.signal),
-          rpc("eth_gasPrice", [], activeController.signal)
-        ]);
-        if (sequence !== requestSequence) return;
-        const chainId = Number(BigInt(chainHex));
-        if (chainId !== EXPECTED_CHAIN_ID) throw new Error(`Chain ID inesperado: ${chainId}`);
-        const gasWei = BigInt(gasHex);
-        preparedData = {
-          from: address,
-          chainId,
-          nonce: BigInt(pendingHex).toString(),
-          nonceLatest: BigInt(latestHex).toString(),
-          gasPriceWei: gasWei.toString(),
-          gasPriceGwei: formatGwei(gasWei)
-        };
-        document.getElementById("nonce").textContent = preparedData.nonce;
-        document.getElementById("nonce-latest").textContent = preparedData.nonceLatest;
-        document.getElementById("gas-gwei").textContent = `${preparedData.gasPriceGwei} gwei`;
-        document.getElementById("gas-wei").textContent = preparedData.gasPriceWei;
-        document.getElementById("chain-id").textContent = chainId;
-        results.hidden = false;
-        setStatus("Dados atualizados. Transfere-os para o dispositivo offline.", "success");
+        const candidates = await getRpcCandidates();
+        let lastError = null;
+        for (const candidate of candidates) {
+          if (sequence !== requestSequence) return;
+          setStatus(`A consultar via ${candidate.url} (${candidate.latency} ms)…`, "pending");
+          try {
+            const [pendingHex, latestHex, gasHex] = await Promise.all([
+              rpcAt(candidate.url, "eth_getTransactionCount", [address, "pending"]),
+              rpcAt(candidate.url, "eth_getTransactionCount", [address, "latest"]),
+              rpcAt(candidate.url, "eth_gasPrice", [])
+            ]);
+            if (sequence !== requestSequence) return;
+            const gasWei = BigInt(gasHex);
+            preparedData = {
+              from: address,
+              chainId: EXPECTED_CHAIN_ID,
+              nonce: BigInt(pendingHex).toString(),
+              nonceLatest: BigInt(latestHex).toString(),
+              gasPriceWei: gasWei.toString(),
+              gasPriceGwei: formatGwei(gasWei)
+            };
+            document.getElementById("nonce").textContent = preparedData.nonce;
+            document.getElementById("nonce-latest").textContent = preparedData.nonceLatest;
+            document.getElementById("gas-gwei").textContent = `${preparedData.gasPriceGwei} gwei`;
+            document.getElementById("gas-wei").textContent = preparedData.gasPriceWei;
+            document.getElementById("chain-id").textContent = EXPECTED_CHAIN_ID;
+            document.getElementById("rpc-used").textContent = candidate.url;
+            document.getElementById("rpc-latency").textContent = `${candidate.latency} ms`;
+            results.hidden = false;
+            setStatus("Dados atualizados. Transfere-os para o dispositivo offline.", "success");
+            return;
+          } catch (error) {
+            if (sequence !== requestSequence) return;
+            lastError = error.name === "AbortError"
+              ? new Error(`O RPC ${candidate.url} excedeu o tempo limite.`)
+              : error;
+          }
+        }
+        rpcCache = null;
+        throw lastError || new Error("Falha ao consultar os RPCs.");
       } catch (error) {
-        if (error.name === "AbortError" || sequence !== requestSequence) return;
+        if (sequence !== requestSequence) return;
         const message = error instanceof TypeError
-          ? "Não foi possível contactar o RPC. Verifica a ligação ou um bloqueio de CORS."
+          ? "Não foi possível contactar os RPCs. Verifica a ligação ou um bloqueio de CORS."
           : error.message;
         setStatus(message, "error");
       } finally {
-        if (sequence === requestSequence) {
-          lookupButton.disabled = false;
-          activeController = null;
-        }
+        if (sequence === requestSequence) lookupButton.disabled = false;
       }
     }
 
@@ -246,6 +301,8 @@
 
     fromInput.addEventListener("input", () => {
       clearTimeout(debounceTimer);
+      requestSequence += 1;
+      lookupButton.disabled = false;
       results.hidden = true;
       preparedData = null;
       setStatus("");

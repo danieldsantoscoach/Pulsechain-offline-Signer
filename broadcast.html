@@ -104,15 +104,22 @@
       <a id="tx-link" href="#" target="_blank" rel="noopener noreferrer">Ver no PulseFusion Scan →</a>
     </section>
     <p class="warning">A transmissão é irreversível. Confirma que colaste exatamente a transação que verificaste e assinaste offline.</p>
-    <p class="security">Esta página nunca pede nem aceita private keys ou seed phrases.</p>
+    <p class="security">Esta página nunca pede nem aceita private keys ou seed phrases. Os RPCs são medidos com eth_chainId e a transação é enviada apenas a um por tentativa.</p>
     <nav>
       <a href="index.html">← Preparação online</a>
       <span>Chain ID 369</span>
     </nav>
   </main>
   <script>
-    const RPC_URL = "https://rpc.pulsechain.com";
+    const RPC_URLS = [
+      "https://rpc.pulsechain.com",
+      "https://rpc.libertyswap.finance",
+      "https://pulsechain-rpc.publicnode.com"
+    ];
     const EXPLORER_URL = "https://scan.pulsefusion.io";
+    const EXPECTED_CHAIN_ID = 369;
+    const RPC_TIMEOUT_MS = 8000;
+    const RPC_CACHE_MS = 30000;
     const form = document.getElementById("broadcast-form");
     const rawInput = document.getElementById("raw-transaction");
     const broadcastButton = document.getElementById("broadcast");
@@ -120,6 +127,8 @@
     const result = document.getElementById("result");
     const txHash = document.getElementById("tx-hash");
     const txLink = document.getElementById("tx-link");
+    let rpcCache = null;
+    let rpcProbePromise = null;
 
     function setStatus(message, type = "") {
       statusBox.textContent = message;
@@ -135,20 +144,58 @@
       return `0x${hex}`;
     }
 
-    async function rpc(method, params) {
-      const response = await fetch(RPC_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params })
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const payload = await response.json();
-      if (payload.error) throw new Error(payload.error.message || "Erro JSON-RPC");
-      return payload.result;
+    async function rpcAt(url, method, params) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
+          signal: controller.signal
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const payload = await response.json();
+        if (payload.error) throw new Error(payload.error.message || "Erro JSON-RPC");
+        return payload.result;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    async function probeRpc(url) {
+      const started = performance.now();
+      const chainHex = await rpcAt(url, "eth_chainId", []);
+      const latency = Math.round(performance.now() - started);
+      const chainId = Number(BigInt(chainHex));
+      if (chainId !== EXPECTED_CHAIN_ID) throw new Error(`Chain ID inesperado em ${url}: ${chainId}`);
+      return { url, latency };
+    }
+
+    async function getRpcCandidates() {
+      if (rpcCache && Date.now() - rpcCache.timestamp < RPC_CACHE_MS) return rpcCache.candidates;
+      if (!rpcProbePromise) {
+        rpcProbePromise = (async () => {
+          const results = await Promise.allSettled(RPC_URLS.map(probeRpc));
+          const candidates = results
+            .filter(result => result.status === "fulfilled")
+            .map(result => result.value)
+            .sort((a, b) => a.latency - b.latency);
+          if (!candidates.length) throw new Error("Nenhum RPC respondeu. Verifica a ligação ou um bloqueio de CORS.");
+          rpcCache = { timestamp: Date.now(), candidates };
+          return candidates;
+        })();
+      }
+      try {
+        return await rpcProbePromise;
+      } finally {
+        rpcProbePromise = null;
+      }
     }
 
     form.addEventListener("submit", async event => {
       event.preventDefault();
+      if (broadcastButton.disabled) return;
       result.hidden = true;
       let rawTransaction;
       try {
@@ -160,19 +207,25 @@
       if (!window.confirm("Transmitir esta transação assinada para a PulseChain? A ação é irreversível.")) return;
       broadcastButton.disabled = true;
       broadcastButton.textContent = "A transmitir…";
-      setStatus("A enviar eth_sendRawTransaction…", "pending");
+      setStatus("A medir a latência dos RPCs…", "pending");
       try {
-        const hash = await rpc("eth_sendRawTransaction", [rawTransaction]);
+        const candidates = await getRpcCandidates();
+        const selected = candidates[0];
+        setStatus(`A enviar via ${selected.url} (${selected.latency} ms)…`, "pending");
+        const hash = await rpcAt(selected.url, "eth_sendRawTransaction", [rawTransaction]);
         if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error("O RPC não devolveu um hash de transação válido.");
         txHash.textContent = hash;
         txLink.href = `${EXPLORER_URL}/tx/${hash}`;
         result.hidden = false;
         rawInput.value = "";
-        setStatus("Transação transmitida com sucesso.", "success");
+        setStatus(`Transação transmitida via ${selected.url} (${selected.latency} ms).`, "success");
       } catch (error) {
+        rpcCache = null;
         const message = error instanceof TypeError
           ? "Não foi possível contactar o RPC. Verifica a ligação ou um bloqueio de CORS."
-          : error.message;
+          : error.name === "AbortError"
+            ? "O RPC excedeu o tempo limite. Tenta novamente."
+            : error.message;
         setStatus(message, "error");
       } finally {
         broadcastButton.disabled = false;
